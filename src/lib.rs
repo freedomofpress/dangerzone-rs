@@ -15,7 +15,7 @@ mod error;
 mod ocr;
 mod util;
 
-pub use error::{CorruptedPageField, PageError, PixelDataError};
+pub use error::{CorruptedPageField, OcrError, PageError, PixelDataError};
 pub use util::{replace_control_chars, Untrusted};
 
 pub const IMAGE_NAME: &str = "ghcr.io/freedomofpress/dangerzone/v1";
@@ -590,12 +590,9 @@ pub fn apply_ocr_fn(input_path: String, output_path: String) -> Result<()> {
     let pages = parse_pixel_data(&pixels_data)?;
 
     let backend = TesseractOcr::new();
-    let ocr_pages = backend
-        .ocr_pages(&pages)
-        .context("Failed to run OCR backend")?;
+    let ocr_pages = backend.ocr_pages(&pages)?;
 
     pixels_to_pdf_with_ocr(&pages, &ocr_pages, &output_path)
-        .context("Failed to convert pixels to OCR PDF")
 }
 
 /// Python bindings module
