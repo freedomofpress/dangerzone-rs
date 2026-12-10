@@ -159,7 +159,7 @@ fn forward_sanitized_text<R: BufRead, W: Write + IsTerminal>(
 }
 
 /// Convert a document to raw RGB pixel data using the Dangerzone container
-pub fn convert_doc_to_pixels(input_path: String) -> Result<Vec<u8>> {
+pub fn convert_doc_to_pixels<R: Read>(mut input: R) -> Result<Vec<u8>> {
     eprintln!("Converting document to pixels...");
 
     let mut args = vec!["run".to_string()];
@@ -193,14 +193,10 @@ pub fn convert_doc_to_pixels(input_path: String) -> Result<Vec<u8>> {
     });
 
     // Read the input document
-    let mut input_file = File::open(&input_path).context(format!(
-        "Failed to open input file '{input_path_sanitized}'",
-        input_path_sanitized = replace_control_chars(&input_path, false)
-    ))?;
     let mut input_data = Vec::new();
-    input_file
+    input
         .read_to_end(&mut input_data)
-        .context("Failed to read input file")?;
+        .context("Failed to read input")?;
 
     // Write the document to the container's stdin
     if let Some(mut stdin) = child.stdin.take() {
@@ -240,67 +236,70 @@ pub fn convert_doc_to_pixels(input_path: String) -> Result<Vec<u8>> {
 }
 
 /// Convert pixel data to a PDF file
-pub fn pixels_to_pdf(pages: Vec<PageData>, output_path: String) -> Result<()> {
-    eprintln!("Converting pixels to safe PDF...");
+pub fn pixels_to_pdf<W: Write>(pages: Vec<PageData>, output: W) -> Result<()> {
+    write_pages_to_pdf_file(&pages, None, || Ok(output), "Failed to write PDF")
+}
 
-    write_pages_to_pdf_file(&pages, None, &output_path, "Failed to write PDF")?;
+fn write_pages_to_pdf_file<W: Write>(
+    pages: &[PageData],
+    ocr_pages: Option<&[ocr::OcrPage]>,
+    open_output: impl FnOnce() -> Result<W>,
+    write_context: &'static str,
+) -> Result<()> {
+    let ocr_str = if ocr_pages.is_some() {
+        " with OCR text layer"
+    } else {
+        ""
+    };
+    eprintln!("Converting pixels to safe PDF{ocr_str}...");
 
+    if pages.is_empty() {
+        anyhow::bail!("No pages to convert");
+    }
+
+    let mut output = open_output()?;
+    write_pdf(&mut output, pages, ocr_pages).context(write_context)
+}
+
+/// Convert a document to a safe PDF in one call
+pub fn convert_document(input_path: String, output_path: String, apply_ocr: bool) -> Result<()> {
+    let input_file = File::open(&input_path).context(format!(
+        "Failed to open input file '{input_path_sanitized}'",
+        input_path_sanitized = replace_control_chars(&input_path, false)
+    ))?;
+    let open_output = || {
+        File::create(&output_path).with_context(|| {
+            format!(
+                "Failed to create output file '{output_path_sanitized}'",
+                output_path_sanitized = replace_control_chars(&output_path, false)
+            )
+        })
+    };
+
+    let ocr_str = if apply_ocr { " with OCR" } else { "" };
+    convert(input_file, open_output, apply_ocr)?;
     eprintln!(
-        "Safe PDF created successfully at: {output_path_sanitized}",
+        "Safe PDF created{ocr_str} successfully at: {output_path_sanitized}",
         output_path_sanitized = replace_control_chars(&output_path, false)
     );
     Ok(())
 }
 
-/// Convert pixel data to a PDF file and add the provided OCR text layer
-fn pixels_to_pdf_with_ocr(
-    pages: &[PageData],
-    ocr_pages: &[ocr::OcrPage],
-    output_path: &str,
+/// Convert a generic input to a safe PDF in one call
+fn convert<R: Read, W: Write>(
+    input: R,
+    open_output: impl FnOnce() -> Result<W>,
+    apply_ocr: bool,
 ) -> Result<()> {
-    eprintln!("Converting pixels to safe PDF with OCR text layer...");
-
-    write_pages_to_pdf_file(
-        pages,
-        Some(ocr_pages),
-        output_path,
-        "Failed to write PDF with OCR",
-    )?;
-
-    eprintln!(
-        "Safe PDF with OCR created successfully at: {output_path_sanitized}",
-        output_path_sanitized = replace_control_chars(output_path, false)
-    );
-    Ok(())
-}
-
-fn write_pages_to_pdf_file(
-    pages: &[PageData],
-    ocr_pages: Option<&[ocr::OcrPage]>,
-    output_path: &str,
-    write_context: &'static str,
-) -> Result<()> {
-    if pages.is_empty() {
-        anyhow::bail!("No pages to convert");
-    }
-
-    let mut file = File::create(output_path).context(format!(
-        "Failed to create output file '{output_path_sanitized}'",
-        output_path_sanitized = replace_control_chars(output_path, false)
-    ))?;
-    write_pdf(&mut file, pages, ocr_pages).context(write_context)
-}
-
-/// Convert a document to a safe PDF in one call
-pub fn convert_document(input_path: String, output_path: String, apply_ocr: bool) -> Result<()> {
-    if apply_ocr {
-        return apply_ocr_fn(input_path, output_path);
-    }
-
-    let pixels_data = convert_doc_to_pixels(input_path)?;
+    let pixels_data = convert_doc_to_pixels(input)?;
     let pages = parse_pixel_data(pixels_data)?;
 
-    pixels_to_pdf(pages, output_path).context("Failed to convert pixels to PDF")
+    if apply_ocr {
+        return apply_ocr_with_output(pages, open_output);
+    }
+
+    write_pages_to_pdf_file(&pages, None, open_output, "Failed to write PDF")
+        .context("Failed to convert pixels to PDF")
 }
 
 /// Write a minimal PDF file with embedded RGB pixel data
@@ -493,18 +492,27 @@ fn write_pdf<W: Write>(
 // I want to use conditional compilation flags to dynamically set the OCR backend.
 // This way `apply_ocr_fn` should be platform aware.
 pub fn apply_ocr_fn(input_path: String, output_path: String) -> Result<()> {
-    eprintln!("Applying OCR with integrated backend...");
+    convert_document(input_path, output_path, true)
+}
 
-    let pixels_data = convert_doc_to_pixels(input_path)?;
-    let pages = parse_pixel_data(pixels_data)?;
+fn apply_ocr_with_output<W: Write>(
+    pages: Vec<PageData>,
+    open_output: impl FnOnce() -> Result<W>,
+) -> Result<()> {
+    eprintln!("Applying OCR with integrated backend...");
 
     let backend = TesseractOcr::new();
     let ocr_pages = backend
         .ocr_pages(&pages)
         .context("Failed to run OCR backend")?;
 
-    pixels_to_pdf_with_ocr(&pages, &ocr_pages, &output_path)
-        .context("Failed to convert pixels to OCR PDF")
+    write_pages_to_pdf_file(
+        &pages,
+        Some(&ocr_pages),
+        open_output,
+        "Failed to write PDF with OCR",
+    )
+    .context("Failed to convert pixels to OCR PDF")
 }
 
 /// Python bindings module
