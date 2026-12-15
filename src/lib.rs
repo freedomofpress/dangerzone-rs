@@ -3,6 +3,8 @@ use anyhow::{Context, Result};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use ocr::OcrBackend;
+use std::fmt;
+use std::fmt::Debug;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -59,7 +61,7 @@ fn expected_page_len(width: u16, height: u16) -> Result<usize, PageError> {
 /// The fields are private so that a `PageData` always holds exactly
 /// `width * height * 3` bytes, with dimensions within [`MAX_PAGE_WIDTH`] and
 /// [`MAX_PAGE_HEIGHT`]. The PDF writer and the OCR backend rely on this.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PageData {
     width: u16,
     height: u16,
@@ -108,6 +110,17 @@ impl PageData {
     /// Take the pixels out of the page, without copying them.
     pub fn into_pixels(self) -> Vec<u8> {
         self.pixels
+    }
+}
+
+impl Debug for PageData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageData")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            // Just the pixel count, to avoid leaks.
+            .field("pixel count", &self.pixels.len())
+            .finish()
     }
 }
 
